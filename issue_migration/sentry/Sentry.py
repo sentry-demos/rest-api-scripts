@@ -311,3 +311,112 @@ class Sentry:
     def build_discover_query(self, migration_id):
         url = f'https://{self.saas_options["org_name"]}.sentry.io/issues/?query=+migration_id%3A{migration_id}&referrer=issue-list&statsPeriod=90d'
         return url
+
+    # -------------------------------------------------------------------------
+    # Grouping / fingerprint configuration (project-level)
+    # -------------------------------------------------------------------------
+    # These are project options, not per-issue data. They are read from the
+    # on-prem project and written to the SaaS project once, before issues are
+    # replayed, so replayed events group the same way they did on-prem.
+
+    # Config keys that map cleanly to project-update body params and can be
+    # written safely to SaaS.
+    SAFE_GROUPING_KEYS = ["fingerprintingRules", "groupingEnhancements"]
+    # Additional keys we surface for the operator but do NOT write automatically,
+    # because forcing the SaaS grouping algorithm version can change how events
+    # group and is generally discouraged.
+    INFO_GROUPING_KEYS = ["groupingConfig", "secondaryGroupingConfig"]
+
+    def get_on_prem_project_grouping_config(self):
+        url = f'{self.on_prem_options["url"]}projects/{self.on_prem_options["org_name"]}/{self.on_prem_options["project_name"]}/'
+        response = request(url, method = "GET")
+        if response is not None and response.status_code == 200:
+            data = response.json()
+            config = {}
+            for key in self.SAFE_GROUPING_KEYS + self.INFO_GROUPING_KEYS:
+                config[key] = data.get(key)
+            return config
+
+        if response is not None:
+            print(response.json())
+        return None
+
+    def set_saas_project_grouping_config(self, config):
+        payload = {}
+        for key in self.SAFE_GROUPING_KEYS:
+            value = config.get(key)
+            # Send empty strings too (an operator may want to clear a rule set),
+            # but skip keys that were absent from the on-prem response.
+            if value is not None:
+                payload[key] = value
+
+        if len(payload) == 0:
+            return {"skipped": True}
+
+        url = f'{self.saas_options["url"]}projects/{self.saas_options["org_name"]}/{self.saas_options["project_name"]}/'
+        response = request(url, method = "PUT", payload = payload)
+        if response is not None and response.status_code == 200:
+            return response.json()
+
+        if response is not None:
+            print(response.json())
+        return None
+
+    # -------------------------------------------------------------------------
+    # Issue comments (notes)
+    # -------------------------------------------------------------------------
+    # NOTE: The public Sentry API does not allow setting a comment's author or
+    # timestamp - a created note is always attributed to the auth-token owner
+    # and stamped at creation time. To preserve provenance we prepend the
+    # original author + timestamp to the comment body (see main.py).
+
+    def get_on_prem_issue_comments(self, issue_id):
+        url = f'{self.on_prem_options["url"]}issues/{issue_id}/comments/'
+        comments = []
+        response = request(url, method = "GET")
+        if response is None or response.status_code != 200:
+            if response is not None:
+                print(response.json())
+            return None
+
+        comments = comments + response.json()
+        next = response.links.get('next', {}).get('results') == 'true'
+        while next:
+            url = response.links.get('next', {}).get('url')
+            response = request(url, method = "GET")
+            if response is None or response.status_code != 200:
+                break
+            comments = comments + response.json()
+            next = response.links.get('next', {}).get('results') == 'true'
+
+        return comments
+
+    def get_saas_issue_comments(self, group_id):
+        url = f'{self.saas_options["url"]}issues/{group_id}/comments/'
+        comments = []
+        response = request(url, method = "GET")
+        if response is None or response.status_code != 200:
+            return comments
+
+        comments = comments + response.json()
+        next = response.links.get('next', {}).get('results') == 'true'
+        while next:
+            url = response.links.get('next', {}).get('url')
+            response = request(url, method = "GET")
+            if response is None or response.status_code != 200:
+                break
+            comments = comments + response.json()
+            next = response.links.get('next', {}).get('results') == 'true'
+
+        return comments
+
+    @dryable.Dryable()
+    def create_saas_comment(self, group_id, text):
+        url = f'{self.saas_options["url"]}issues/{group_id}/comments/'
+        response = request(url, method = "POST", payload = {"text": text}, authenticated = True)
+        if response is not None and response.status_code in [200, 201]:
+            return response.json()
+
+        if response is not None:
+            print(response.json())
+        return None

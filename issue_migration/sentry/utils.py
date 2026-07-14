@@ -81,7 +81,7 @@ def get_dry_run(args):
     return False
 
 def process_cli_args(args, logger):
-    valid_args = ["--dry-run", "--start", "--end", "--issues", "--fetchRelease"]
+    valid_args = ["--dry-run", "--start", "--end", "--issues", "--fetchRelease", "--comments", "--sync-grouping"]
     if "--help" in args:
         print_help_log()
         return False
@@ -106,6 +106,12 @@ def print_help_log():
         },
         {
             "--issues" : "\tList of issues to migrate from on-prem to SaaS"
+        },
+        {
+            "--comments" : "\tMigrate each issue's historical comments as provenance-prefixed notes (author/timestamp preserved in the comment body, not natively)"
+        },
+        {
+            "--sync-grouping" : "Copy fingerprint rules and grouping enhancements from the on-prem project to the SaaS project before replaying issues"
         }
     ]
     print('ARGUMENT \t DESCRIPTION')
@@ -115,6 +121,21 @@ def print_help_log():
         for key in i:
             print(f'{key}{i[key]}')
 
+
+def build_migrated_comment_body(comment):
+    """Build a SaaS comment body that preserves the original author and
+    timestamp in text, since the API cannot set them natively."""
+    if comment is None:
+        return None
+    text = (comment.get("data") or {}).get("text") or comment.get("text")
+    if not text:
+        return None
+    author = "unknown user"
+    user = comment.get("user")
+    if isinstance(user, dict):
+        author = user.get("email") or user.get("name") or user.get("username") or author
+    timestamp = comment.get("dateCreated") or "unknown time"
+    return f'[Migrated from self-hosted — originally by {author} on {timestamp}]\n\n{text}'
 
 def replace_all(str, chars, new_val = ""):
     for char in chars:

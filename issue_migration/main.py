@@ -29,11 +29,17 @@ class Main:
             self.dry_run = "--dry-run" in cli_args
             dryable.set(self.dry_run)
 
+            self.migrate_comments = "--comments" in cli_args
+            self.sync_grouping = "--sync-grouping" in cli_args
+
             if self.dry_run:
                 self.logger.debug('Running in dry-mode')
-            
+
             self.memberObj.populate_members(self.sentry.get_org_members())
             self.memberObj.populate_teams(self.sentry.get_org_teams())
+
+            if self.sync_grouping:
+                self.sync_grouping_config()
 
             filters = utils.get_request_filters(sys.argv, self.logger)
             if filters is None:
@@ -48,6 +54,7 @@ class Main:
             if metadata is not None:
                 if self.dry_run:
                     self.print_issue_data(metadata)
+                    self.preview_dry_run_comments(metadata)
                 else:
                     self.update_issues(metadata)
                 
@@ -83,14 +90,15 @@ class Main:
             event_id = issue["event_id"]
             issue_metadata = utils.get_issue_attr(event_id, metadata, "issue_metadata")
             integration_data = utils.get_issue_attr(event_id, metadata, "integration_data")
+            onprem_id = utils.get_issue_attr(event_id, metadata, "onprem_id")
 
             if issue_metadata is None:
                 self.logger.warn(f'Could not update SaaS issue with ID {issue_id} (Issue created but not updated) - Skipping...')
                 continue
 
-            self.update_issue_metadata(issue_id, issue_metadata, integration_data)
+            self.update_issue_metadata(issue_id, issue_metadata, integration_data, onprem_id)
     
-    def update_issue_metadata(self, issue_id, issue_metadata, integration_data):
+    def update_issue_metadata(self, issue_id, issue_metadata, integration_data, onprem_id = None):
         response = self.sentry.update_issue(issue_id, issue_metadata)
         if response is not None and "id" in response:
             self.logger.info(f'SaaS Issue with ID {issue_id} metadata updated succesfully!')
@@ -106,6 +114,8 @@ class Main:
                 self.logger.error(f'SaaS Issue with ID {issue_id} external issues could not be updated')
         else:
             self.logger.debug(f'No external issues linked to Issue with ID {issue_id}')
+
+        self.migrate_issue_comments(issue_id, onprem_id)
 
     def create_issues_on_sass(self, issues):
         f = open('./output.json', "w")
@@ -213,14 +223,15 @@ class Main:
 
                     if existingIssueID is not None and not self.dry_run:
                         self.logger.debug(f'Issue already created in SaaS instance with ID {existingIssueID} - Only updating issue with metadata')
-                        self.update_issue_metadata(existingIssueID, issue_metadata, integration_data)
+                        self.update_issue_metadata(existingIssueID, issue_metadata, integration_data, issue["id"])
                         continue
 
                     if self.dry_run:
                         obj = {
                             "issue_skeleton" : payload,
                             "issue_metadata" : issue_metadata,
-                            "integration_data" : integration_data
+                            "integration_data" : integration_data,
+                            "onprem_id" : issue["id"]
                         }
                         metadata.append(obj)
                     else:
@@ -228,7 +239,8 @@ class Main:
                         obj = {
                             "event_id" : eventResponse["id"],
                             "issue_metadata" : issue_metadata,
-                            "integration_data" : integration_data
+                            "integration_data" : integration_data,
+                            "onprem_id" : issue["id"]
                         }
                         metadata.append(obj)
 
@@ -249,6 +261,140 @@ class Main:
 
     def print_issue_data(self, data):
         self.logger.debug(data, True)
+
+    def sync_grouping_config(self):
+        """Copy project-level grouping config (fingerprint rules + grouping
+        enhancements) from the on-prem project to the SaaS project. This is a
+        one-time, project-level operation - it is intentionally NOT part of the
+        per-issue loop."""
+        self.logger.debug('Syncing grouping configuration from on-prem to SaaS')
+        config = self.sentry.get_on_prem_project_grouping_config()
+        if config is None:
+            self.logger.warn('Could not fetch on-prem grouping config - skipping grouping sync')
+            return
+
+        # Grouping settings that would actually be applied to the SaaS project.
+        would_apply = [key for key in self.sentry.SAFE_GROUPING_KEYS if config.get(key) is not None]
+        if self.dry_run:
+            if len(would_apply) == 0:
+                self.logger.debug('Dry-run: no fingerprint rules or grouping enhancements found on-prem - nothing would be migrated')
+            else:
+                self.logger.info(f'Dry-run: the following grouping settings would be migrated to SaaS: {", ".join(would_apply)}')
+
+        for key in self.sentry.SAFE_GROUPING_KEYS:
+            value = config.get(key)
+            preview = (value[:200] + '...') if isinstance(value, str) and len(value) > 200 else value
+            label = 'would migrate' if (self.dry_run and value is not None) else 'On-prem'
+            self.logger.debug(f'{label} {key}: {preview!r}')
+
+        # Surface (but don't force) the grouping algorithm version. Overriding
+        # the SaaS grouping algorithm can change how events group and is
+        # generally discouraged, so the operator should review this manually.
+        for key in self.sentry.INFO_GROUPING_KEYS:
+            if config.get(key):
+                self.logger.info(
+                    f'On-prem {key} is {config.get(key)!r} - NOT applied automatically. '
+                    f'Review SaaS project grouping settings if you need to match it.'
+                )
+
+        if self.dry_run:
+            self.logger.debug('Dry-run: grouping config will not be written to SaaS')
+            return
+
+        result = self.sentry.set_saas_project_grouping_config(config)
+        if result is not None and result.get("skipped"):
+            self.logger.warn('No fingerprint rules or grouping enhancements found on-prem - nothing to sync')
+        elif result is not None:
+            self.logger.info('SaaS project grouping configuration updated successfully!')
+        else:
+            self.logger.error('Could not update SaaS project grouping configuration')
+
+    def preview_dry_run_comments(self, metadata):
+        """Dry-run preview: list the comments that WOULD be migrated. Only
+        previews issues that passed normalization (i.e. that would actually be
+        created on SaaS), mirroring the real run. Reads on-prem comments only
+        (read-only) - nothing is written to SaaS."""
+        if not self.migrate_comments:
+            return
+
+        self.logger.debug('Dry-run: previewing comments that would be migrated')
+        total = 0
+        for data in metadata:
+            onprem_id = data.get("onprem_id")
+            if onprem_id is None:
+                continue
+
+            comments = self.sentry.get_on_prem_issue_comments(onprem_id)
+            if comments is None:
+                self.logger.warn(f'Dry-run: could not fetch comments for on-prem issue {onprem_id}')
+                continue
+            if len(comments) == 0:
+                continue
+
+            comments = sorted(comments, key=lambda c: c.get("dateCreated") or "")
+            self.logger.debug(f'On-prem issue {onprem_id}: {len(comments)} comment(s) would be migrated')
+            for comment in comments:
+                body = utils.build_migrated_comment_body(comment)
+                if body is None:
+                    continue
+                total = total + 1
+                self.logger.debug(f'--- Comment that would be migrated (on-prem issue {onprem_id}) ---\n{body}')
+
+        if total == 0:
+            self.logger.debug('Dry-run: no comments found to migrate')
+        else:
+            self.logger.info(
+                f'Dry-run: {total} comment(s) would be migrated in total '
+                f'(original author/timestamp preserved in the comment body, not natively)'
+            )
+
+    def migrate_issue_comments(self, saas_group_id, onprem_id):
+        """Replay an on-prem issue's comments onto the newly created SaaS issue.
+
+        IMPORTANT: The Sentry API attributes every created note to the auth
+        token's owner and stamps it at creation time - the original author and
+        timestamp cannot be set via the API. We therefore preserve provenance
+        by prepending it to the comment body."""
+        if not self.migrate_comments or onprem_id is None:
+            return
+
+        source_comments = self.sentry.get_on_prem_issue_comments(onprem_id)
+        if source_comments is None:
+            self.logger.warn(f'Could not fetch comments for on-prem issue {onprem_id} - skipping comments')
+            return
+        if len(source_comments) == 0:
+            return
+
+        # Oldest first so migrated notes read in chronological order.
+        source_comments = sorted(source_comments, key=lambda c: c.get("dateCreated") or "")
+
+        # Skip comments already migrated (idempotent across re-runs).
+        existing_texts = set()
+        if not self.dry_run:
+            for existing in self.sentry.get_saas_issue_comments(saas_group_id):
+                existing_text = (existing.get("data") or {}).get("text")
+                if existing_text:
+                    existing_texts.add(existing_text)
+
+        migrated = 0
+        for comment in source_comments:
+            text = utils.build_migrated_comment_body(comment)
+            if text is None:
+                continue
+            if text in existing_texts:
+                continue
+            response = self.sentry.create_saas_comment(saas_group_id, text)
+            if self.dry_run or response is not None:
+                migrated = migrated + 1
+                existing_texts.add(text)
+            else:
+                self.logger.error(f'Could not migrate a comment to SaaS issue {saas_group_id}')
+
+        if migrated > 0:
+            self.logger.info(
+                f'Migrated {migrated} comment(s) to SaaS issue {saas_group_id} '
+                f'(original author/timestamp preserved in the comment body, not natively)'
+            )
 
 if __name__ == "__main__":
     main = Main()
