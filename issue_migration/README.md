@@ -54,6 +54,8 @@ The script will accept different CLI arguments at the time of calling `main.py`.
 
 - `--dry-run` -> Runs the script in dry-mode. Events will not be sent to SaaS but it will print the payload that was generated
 - `--help` -> Prints help log - It will print out all the CLI arguments that are available
+- `--comments` -> Also migrate each issue's historical comments (see [Migrating comments](#migrating-comments))
+- `--sync-grouping` -> Copy the on-prem project's grouping configuration to the SaaS project before replaying issues (see [Syncing grouping configuration](#syncing-grouping-configuration))
 
 There are 2 ways that you can specify the criteria that are used to fetch issues from an on-prem instance:
 
@@ -70,6 +72,38 @@ There are 2 ways that you can specify the criteria that are used to fetch issues
 	- `END` = (`YYYY-mm-dd`) ISO end date when issues are going to be fetched from an on-prem instance. (If this argument is specified, then the `START` argument has to also be specified)
 
 **NOTE:** Values specified via the CLI will overwrite values specified in an `.env` file
+
+### Migrating comments
+---
+When the `--comments` flag is passed, the script fetches each on-prem issue's comments (`GET /issues/{id}/comments/`) and recreates them on the corresponding SaaS issue (`POST /issues/{id}/comments/`).
+
+**Important limitation:** The Sentry API does **not** allow setting a comment's author or timestamp. Any comment created through the API is attributed to the owner of `SAAS_AUTH_TOKEN` and stamped with the time it was created. This is enforced server-side (the note endpoint hard-codes the author to the authenticated user and the create serializer accepts no author/timestamp fields), so it cannot be worked around through the public API.
+
+To avoid losing that information, the script preserves provenance in the comment body. Each migrated comment looks like:
+
+```
+[Migrated from self-hosted — originally by jane@acme.com on 2024-03-12T14:02:00Z]
+
+<the original comment text>
+```
+
+Notes:
+- Comments are migrated oldest-first so they read chronologically.
+- Migration is idempotent: before posting, the script checks existing SaaS comments and skips any whose body already matches, so re-running won't create duplicates.
+- If exact author/timestamp fidelity is a hard requirement, it is not achievable via the public API - raise it with the Sentry import/relocation team.
+
+### Syncing grouping configuration
+---
+When the `--sync-grouping` flag is passed, the script copies **project-level** grouping configuration from the on-prem project to the SaaS project **before** issues are replayed, so replayed events group the same way they did on-prem. This is a one-time project setting, not per-issue data.
+
+Applied automatically (via `PUT /projects/{org}/{project}/`):
+- `fingerprintingRules` (project option `sentry:fingerprinting_rules`)
+- `groupingEnhancements` (project option `sentry:grouping_enhancements`)
+
+Surfaced in the logs but **not** applied automatically:
+- `groupingConfig` / `secondaryGroupingConfig` (the grouping algorithm version). Forcing the SaaS grouping algorithm to an older version can change how events group and is generally discouraged, so review these manually if you need to match them.
+
+**Not covered:** UI-side merges are intentionally out of scope. A merge destroys the child groups (the survivor just carries multiple hashes), the script only replays one event per issue, and merges only apply to error-type issues - so they cannot be faithfully reproduced by this script. Track that separately if needed.
 
 ## Things to look out for
 
