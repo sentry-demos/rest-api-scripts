@@ -91,6 +91,7 @@ Notes:
 - Comments are migrated oldest-first so they read chronologically.
 - Migration is idempotent: before posting, the script checks existing SaaS comments and skips any whose body already matches, so re-running won't create duplicates.
 - If exact author/timestamp fidelity is a hard requirement, it is not achievable via the public API - raise it with the Sentry import/relocation team.
+- Combined with `--dry-run`, nothing is written to SaaS; instead the script lists every comment (with its provenance-prefixed body) that would be migrated, reading on-prem only.
 
 ### Syncing grouping configuration
 ---
@@ -102,6 +103,8 @@ Applied automatically (via `PUT /projects/{org}/{project}/`):
 
 Surfaced in the logs but **not** applied automatically:
 - `groupingConfig` / `secondaryGroupingConfig` (the grouping algorithm version). Forcing the SaaS grouping algorithm to an older version can change how events group and is generally discouraged, so review these manually if you need to match them.
+
+Combined with `--dry-run`, nothing is written to SaaS; instead the script lists which grouping settings would be migrated.
 
 **Not covered:** UI-side merges are intentionally out of scope. A merge destroys the child groups (the survivor just carries multiple hashes), the script only replays one event per issue, and merges only apply to error-type issues - so they cannot be faithfully reproduced by this script. Track that separately if needed.
 
